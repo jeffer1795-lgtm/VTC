@@ -609,6 +609,11 @@ function initDB(){
     if(!Array.isArray(p.catalogs.contratista)) p.catalogs.contratista = [];
     if(!Array.isArray(p.catalogs.interventoria))
       p.catalogs.interventoria = esSI ? seedInterventoria() : [];
+    if(!Array.isArray(p.catalogs.frentes)) p.catalogs.frentes = [];
+    // Sincronizar frentes actuales en el catálogo del proyecto
+    p.jornada.fronts.forEach(f => {
+      syncFrenteCatalogo(p, f);
+    });
     if(!Array.isArray(p.jornada.fronts) || !p.jornada.fronts.length)
       p.jornada.fronts = [newFront(1)];
     if(!p.jornada.checklist) p.jornada.checklist = {};
@@ -659,11 +664,37 @@ function forzarGuardado(){
 function getActiveProject(){ return DB.projects.find(p=>p.id===DB.activeProjectId) || null; }
 function CAT(){
   const p = getActiveProject();
-  if(!p) return {contratista:[], interventoria:[]};
-  if(!p.catalogs) p.catalogs = {contratista:[], interventoria:[]};
+  if(!p) return {contratista:[], interventoria:[], frentes:[]};
+  if(!p.catalogs) p.catalogs = {contratista:[], interventoria:[], frentes:[]};
   if(!Array.isArray(p.catalogs.contratista)) p.catalogs.contratista = [];
   if(!Array.isArray(p.catalogs.interventoria)) p.catalogs.interventoria = [];
+  if(!Array.isArray(p.catalogs.frentes)) p.catalogs.frentes = [];
   return p.catalogs;
+}
+
+function syncFrenteCatalogo(proj, f){
+  if(!proj || !f) return;
+  if(!proj.catalogs) proj.catalogs = {contratista:[], interventoria:[], frentes:[]};
+  if(!Array.isArray(proj.catalogs.frentes)) proj.catalogs.frentes = [];
+  const nombre = (f.nombre || '').trim();
+  if(!nombre) return;
+  if(!f.catFrenteId){
+    const existente = proj.catalogs.frentes.find(cf => cf.nombre.trim().toLowerCase() === nombre.toLowerCase());
+    if(existente){
+      f.catFrenteId = existente.id;
+    } else {
+      const nuevo = {id: uid(), nombre, direccion: f.direccion || '', coordenadas: f.coordenadas || ''};
+      proj.catalogs.frentes.push(nuevo);
+      f.catFrenteId = nuevo.id;
+      return;
+    }
+  }
+  const item = proj.catalogs.frentes.find(cf => cf.id === f.catFrenteId);
+  if(item){
+    item.nombre = nombre;
+    if(f.direccion !== undefined) item.direccion = f.direccion;
+    if(f.coordenadas !== undefined) item.coordenadas = f.coordenadas;
+  }
 }
 function J(){ const p = getActiveProject(); return p ? p.jornada : null; }
 function getCurrentEngineer(){
@@ -688,13 +719,21 @@ function setFecha(v){
   save();
 }
 
-function updFront(fi, field, value){ J().fronts[fi][field] = value; save(); }
+function updFront(fi, field, value){
+  const f = J().fronts[fi];
+  f[field] = value;
+  if(field === 'direccion' || field === 'coordenadas'){
+    syncFrenteCatalogo(getActiveProject(), f);
+  }
+  save();
+}
 
 /* Fix #2: actualizar el nombre del frente y reflejarlo en pestañas, cabecera y nav móvil */
 function updFrenteNombre(fi, value){
   const j = J();
   if(!j || !j.fronts[fi]) return;
   j.fronts[fi].nombre = value || '';
+  syncFrenteCatalogo(getActiveProject(), j.fronts[fi]);
   const lbl = value || ('Frente ' + (fi+1));
   const tab = document.querySelector(`.tab[data-tab="${fi}"]`);
   if(tab) tab.textContent = lbl;
@@ -843,11 +882,83 @@ function modalCatalogo(tipo){
   `);
 }
 
-function addFront(){
+function addFront(catFrente){
   const j = J();
-  j.fronts.push(newFront(j.fronts.length + 1));
+  const nf = newFront(j.fronts.length + 1);
+  if(catFrente){
+    nf.catFrenteId = catFrente.id;
+    nf.nombre = catFrente.nombre;
+    nf.direccion = catFrente.direccion || '';
+    nf.coordenadas = catFrente.coordenadas || '';
+  } else {
+    syncFrenteCatalogo(getActiveProject(), nf);
+  }
+  j.fronts.push(nf);
   activeTab = j.fronts.length - 1;
   save(); render(); toast('Frente agregado');
+}
+
+function modalCatalogoFrentes(){
+  const cat = CAT().frentes || [];
+  const activosIds = new Set(J().fronts.map(f => f.catFrenteId).filter(Boolean));
+  const filas = cat.length ? cat.map(cf=>{
+    const enJornada = activosIds.has(cf.id) || J().fronts.some(f => f.nombre.trim().toLowerCase() === cf.nombre.trim().toLowerCase());
+    return `
+    <div class="hist-row">
+      <div>
+        <b>${esc(cf.nombre || '(sin nombre)')}</b>
+        <div class="muted">${esc(cf.direccion || 'Sin dirección')} · ${esc(cf.coordenadas || 'Sin coord.')}</div>
+      </div>
+      <div class="hist-actions">
+        ${enJornada
+          ? '<span class="badge alt">En jornada</span>'
+          : `<button class="mini" onclick="agregarFrenteDesdeCatalogo('${cf.id}')">＋ Agregar</button>`}
+        <button class="mini danger" onclick="borrarFrenteCatalogo('${cf.id}')" title="Eliminar del catálogo">✕</button>
+      </div>
+    </div>`;
+  }).join('') : '<p class="muted">Aún no hay frentes guardados en el catálogo de este proyecto.</p>';
+
+  showModal(`
+    <h3>Catálogo de frentes de trabajo</h3>
+    <p class="muted" style="margin-top:0">Los frentes guardados aquí se cargan automáticamente en cada nueva jornada del proyecto.</p>
+    ${filas}
+    <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+      <b style="font-size:12.5px">Registrar nuevo frente en el catálogo</b>
+      <div class="grid2" style="margin-top:8px">
+        <label>Nombre del frente<input id="cfNombre" placeholder="Ej: Frente 1 - Parque San Pío"></label>
+        <label>Dirección / abscisa<input id="cfDir" placeholder="Dirección o sector"></label>
+      </div>
+      <label style="margin-top:6px">Coordenadas (opcional)<input id="cfCoord" placeholder="lat, long"></label>
+      <button class="primary mini" style="margin-top:6px" onclick="crearFrenteCatalogo()">＋ Guardar en catálogo y agregar a jornada</button>
+    </div>
+    <div class="modal-actions"><button onclick="closeModal()">Cerrar</button></div>
+  `);
+}
+
+function agregarFrenteDesdeCatalogo(id){
+  const cf = (CAT().frentes || []).find(x => x.id === id);
+  if(!cf) return;
+  addFront(cf);
+  modalCatalogoFrentes();
+}
+
+function crearFrenteCatalogo(){
+  const nombre = document.getElementById('cfNombre').value.trim();
+  const direccion = document.getElementById('cfDir').value.trim();
+  const coordenadas = document.getElementById('cfCoord').value.trim();
+  if(!nombre){ alert('El nombre del frente es obligatorio.'); return; }
+  const nuevo = {id: uid(), nombre, direccion, coordenadas};
+  CAT().frentes.push(nuevo);
+  addFront(nuevo);
+  modalCatalogoFrentes();
+}
+
+function borrarFrenteCatalogo(id){
+  if(!confirm('¿Eliminar este frente del catálogo? No se borrará de las jornadas ya creadas, pero no aparecerá automáticamente en futuras jornadas.')) return;
+  const c = CAT();
+  c.frentes = c.frentes.filter(x => x.id !== id);
+  save();
+  modalCatalogoFrentes();
 }
 function delFront(fi){
   const j = J();
@@ -1082,34 +1193,64 @@ function nuevaJornada(repetirEstructura){
   const proj = getActiveProject();
   if(!proj) return;
   const msg = repetirEstructura
-    ? 'Se creará una jornada nueva copiando los frentes y el personal marcado presente (sin horas ni actividades). ¿Continuar?'
-    : 'La jornada actual se archivará en el historial y se iniciará una nueva. ¿Continuar?';
+    ? 'Se creará una jornada nueva manteniendo los frentes guardados y el personal marcado presente (sin horas ni actividades). ¿Continuar?'
+    : 'La jornada actual se archivará en el historial y se iniciará una nueva conservando los frentes de trabajo guardados. ¿Continuar?';
   if(!confirm(msg)) return;
   archivarActual();
   const prev = proj.jornada;
   const nueva = blankJornada();
   nueva.engineId = prev.engineId;
   nueva.acompanantes = prev.acompanantes || '';
+
+  // Sincronizar frentes actuales al catálogo antes de construir la nueva jornada
+  prev.fronts.forEach(f => syncFrenteCatalogo(proj, f));
+  const catFrentes = (proj.catalogs && Array.isArray(proj.catalogs.frentes)) ? proj.catalogs.frentes : [];
+
   if(repetirEstructura){
     nueva.fronts = prev.fronts.map((f, i)=>{
       const nf = newFront(i+1);
+      nf.catFrenteId = f.catFrenteId || '';
       nf.nombre = f.nombre;
       nf.direccion = f.direccion;
       nf.coordenadas = f.coordenadas;
       Object.keys(f.contratista).forEach(id=>{
-        if(f.contratista[id].presente) nf.contratista[id] = {presente:true, hora:'', actividad:'', obs:''};
+        if(f.contratista[id].presente) nf.contratista[id] = {presente:true, hora:'', obs:''};
       });
       Object.keys(f.interventoria).forEach(id=>{
         if(f.interventoria[id].presente) nf.interventoria[id] = {presente:true, hora:'', actividad:'', obs:'', justificacion:''};
       });
       return nf;
     });
+    // Asegurar que también se incluyan los demás frentes del catálogo que no estuvieran en prev
+    catFrentes.forEach((cf, idx)=>{
+      const yaEsta = nueva.fronts.some(nf => nf.catFrenteId === cf.id || nf.nombre.trim().toLowerCase() === cf.nombre.trim().toLowerCase());
+      if(!yaEsta){
+        const nf = newFront(nueva.fronts.length + 1);
+        nf.catFrenteId = cf.id;
+        nf.nombre = cf.nombre;
+        nf.direccion = cf.direccion || '';
+        nf.coordenadas = cf.coordenadas || '';
+        nueva.fronts.push(nf);
+      }
+    });
     if(!nueva.fronts.length) nueva.fronts = [newFront(1)];
+  } else if(catFrentes.length){
+    nueva.fronts = catFrentes.map((cf, i)=>{
+      const nf = newFront(i+1);
+      nf.catFrenteId = cf.id;
+      nf.nombre = cf.nombre;
+      nf.direccion = cf.direccion || '';
+      nf.coordenadas = cf.coordenadas || '';
+      return nf;
+    });
+  } else {
+    syncFrenteCatalogo(proj, nueva.fronts[0]);
   }
+
   proj.jornada = nueva;
   activeTab = 0;
   save(); render();
-  toast(repetirEstructura ? 'Jornada creada con la misma estructura' : 'Nueva jornada iniciada');
+  toast(repetirEstructura ? 'Jornada creada con frentes y personal' : 'Nueva jornada iniciada con los frentes guardados');
 }
 function showHistory(){
   const proj = getActiveProject();
@@ -1200,7 +1341,7 @@ function render(){
   if(typeof activeTab === 'number' && activeTab >= j.fronts.length) activeTab = 0;
 
   $('#cargosList').innerHTML = CARGOS.map(c=>`<option value="${esc(c)}">`).join('');
-  const maqTipos = [...new Set(j.fronts.flatMap(f=>f.maquinaria.map(m=>m.tipo)).filter(Boolean))];
+  const maqTipos = [...new Set(j.fronts.flatMap(f=>f.maquinaria.map(m=>m.equipo || m.tipo)).filter(Boolean))];
   $('#maqList').innerHTML = maqTipos.map(c=>`<option value="${esc(c)}">`).join('');
 
   $('#app').innerHTML = `
@@ -1527,6 +1668,7 @@ function renderTabs(){
   });
   h += `<button class="tab" data-tab="resumen" onclick="setTab('resumen')">Resumen de jornada</button>`;
   h += `<button class="tab add" onclick="addFront()">＋ Agregar frente</button>`;
+  h += `<button class="tab add" onclick="modalCatalogoFrentes()" title="Administrar catálogo de frentes guardados">🗂 Catálogo frentes</button>`;
   h += '</div>';
   return h;
 }
@@ -1557,6 +1699,7 @@ function renderA(fi, f){
     <h2>A. Datos generales del frente
       <span class="badge alt">${esc(f.nombre || 'Frente '+(fi+1))}</span>
       <span class="spacer"></span>
+      <button class="mini no-print" onclick="modalCatalogoFrentes()" title="Ver catálogo de frentes">🗂 Catálogo frentes</button>
       <button class="mini danger no-print" onclick="delFront(${fi})">Eliminar frente</button>
     </h2>
     <div class="grid3">
@@ -1607,11 +1750,10 @@ function renderB(fi, f){
           <button type="button" class="ok-btn no-print" onclick="stampNow(this)" title="Hora actual">OK</button>
         </div>
       </td>
-      <td><input value="${esc(e.actividad||'')}" oninput="updPersona(${fi},'contratista','${p.id}','actividad',this.value)" placeholder="Actividad"></td>
       <td><input value="${esc(e.obs||'')}" oninput="updPersona(${fi},'contratista','${p.id}','obs',this.value)" placeholder="Obs."></td>
       <td class="no-print" style="width:36px"><button class="mini danger" onclick="togglePresente(${fi},'contratista','${p.id}',false)" title="Quitar del frente">✕</button></td>
     </tr>`;
-  }).join('') : `<tr><td colspan="7" class="muted" style="text-align:center;padding:12px">Aún no hay personal del Contratista en este frente. Agréguelo con ＋ Nueva persona o desde la lista de abajo.</td></tr>`;
+  }).join('') : `<tr><td colspan="6" class="muted" style="text-align:center;padding:12px">Aún no hay personal del Contratista en este frente. Agréguelo con ＋ Nueva persona o desde la lista de abajo.</td></tr>`;
 
   const chips = ausentes.length
     ? ausentes.map(p =>
@@ -1630,7 +1772,7 @@ function renderB(fi, f){
       <table class="tbl">
         <thead><tr>
           <th>Nombre completo</th><th>Cargo</th><th>Tarjeta / Resolución</th>
-          <th>Hora</th><th>Actividad</th><th>Obs.</th><th></th>
+          <th>Hora</th><th>Obs.</th><th></th>
         </tr></thead>
         <tbody>${filas}</tbody>
       </table>
@@ -1804,30 +1946,28 @@ function renderC(fi, f){
 }
 
 function renderD(fi, f){
-  const filas = f.maquinaria.map((m,ri)=>`
+  const filas = f.maquinaria.map((m,ri)=>{
+    const eqVal = m.equipo !== undefined ? m.equipo : (m.tipo || '');
+    const carVal = m.caracteristicas !== undefined ? m.caracteristicas : [m.marca, m.modelo, m.placa, m.obs].filter(Boolean).join(' · ');
+    return `
     <tr>
-      <td><input value="${esc(m.tipo)}" list="maqList" oninput="updRow(${fi},'maquinaria',${ri},'tipo',this.value)"></td>
-      <td><input value="${esc(m.marca)}" oninput="updRow(${fi},'maquinaria',${ri},'marca',this.value)"></td>
-      <td><input value="${esc(m.modelo)}" oninput="updRow(${fi},'maquinaria',${ri},'modelo',this.value)"></td>
-      <td><input value="${esc(m.placa)}" oninput="updRow(${fi},'maquinaria',${ri},'placa',this.value)"></td>
-      <td><input value="${esc(m.operador)}" oninput="updRow(${fi},'maquinaria',${ri},'operador',this.value)"></td>
-      <td><input value="${esc(m.licencia)}" oninput="updRow(${fi},'maquinaria',${ri},'licencia',this.value)"></td>
-      <td style="width:110px"><select onchange="updRow(${fi},'maquinaria',${ri},'preoperacional',this.value)">${opts(['','Sí','No'], m.preoperacional)}</select></td>
-      <td><input value="${esc(m.obs)}" oninput="updRow(${fi},'maquinaria',${ri},'obs',this.value)"></td>
+      <td><input value="${esc(eqVal)}" list="maqList" placeholder="Ej: Retroexcavadora, vibrocompactador..." oninput="updRow(${fi},'maquinaria',${ri},'equipo',this.value)"></td>
+      <td style="width:120px"><input type="number" min="1" inputmode="numeric" value="${esc(m.cantidad||'')}" placeholder="Ej: 1" oninput="updRow(${fi},'maquinaria',${ri},'cantidad',this.value)"></td>
+      <td><input value="${esc(carVal)}" placeholder="Marca, modelo, placa, estado, operador..." oninput="updRow(${fi},'maquinaria',${ri},'caracteristicas',this.value)"></td>
       <td class="no-print" style="width:36px"><button class="mini danger" onclick="delRow(${fi},'maquinaria',${ri})">✕</button></td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
   return `
   <div class="panel">
     <h2>E. Maquinaria y equipo
       <span class="spacer"></span>
-      <button class="mini no-print" onclick="addRow(${fi},'maquinaria',{tipo:'',marca:'',modelo:'',placa:'',operador:'',licencia:'',preoperacional:'',obs:''})">＋ Equipo</button>
+      <button class="mini no-print" onclick="addRow(${fi},'maquinaria',{equipo:'',cantidad:'',caracteristicas:''})">＋ Equipo</button>
     </h2>
     ${f.maquinaria.length ? `
     <div class="tbl-wrap">
       <table class="tbl">
         <thead><tr>
-          <th>Tipo</th><th>Marca</th><th>Modelo</th><th>Placa / serial</th>
-          <th>Operador</th><th>Licencia / certificación</th><th>Preoperacional</th><th>Observaciones</th><th class="no-print"></th>
+          <th>Equipo</th><th>Cantidad</th><th>Características</th><th class="no-print"></th>
         </tr></thead>
         <tbody>${filas}</tbody>
       </table>
@@ -1879,30 +2019,56 @@ function renderE(fi, f){
   </div>`;
 }
 
+function setDocRespondioDefault(fi, val){
+  const f = J().fronts[fi];
+  const prevDefault = f.docRespondioDefault || '';
+  f.docRespondioDefault = val;
+  DOCS.forEach(doc => {
+    f.docs[doc] = f.docs[doc] || {};
+    if(!f.docs[doc].respondio || f.docs[doc].respondio === prevDefault){
+      f.docs[doc].respondio = val;
+    }
+  });
+  save();
+  render();
+  if(val) toast('Profesional asignado por defecto a todos los documentos');
+}
+
 function renderF(fi, f){
   const c = CAT();
   const profesionales = [...c.contratista, ...c.interventoria].filter(p=>p.nombre);
   const quienOpts = ['','No aplica',...profesionales.map(p=>`${p.nombre} · ${p.cargo||''}`)];
+  const defResp = f.docRespondioDefault || '';
   const filas = DOCS.map(doc=>{
     const e = f.docs[doc] || {};
+    const respVal = (e.respondio !== undefined && e.respondio !== '') ? e.respondio : defResp;
     return `<tr>
       <td style="min-width:210px"><b>${esc(doc)}</b></td>
-      <td style="min-width:180px"><select onchange="updSub(${fi},'docs','${esc(doc)}','respondio',this.value)">${opts(quienOpts,e.respondio)}</select></td>
       <td style="width:100px"><select onchange="updSub(${fi},'docs','${esc(doc)}','enObra',this.value)">${opts(['','Sí','No'], e.enObra)}</select></td>
       <td style="width:105px"><select onchange="updSub(${fi},'docs','${esc(doc)}','actualizado',this.value)">${opts(['','Sí','No'], e.actualizado)}</select></td>
       <td style="width:95px"><select onchange="updSub(${fi},'docs','${esc(doc)}','firmado',this.value)">${opts(['','Sí','No'], e.firmado)}</select></td>
       <td style="min-width:220px"><input value="${esc(e.obs)}" placeholder="Quién dio la excusa, qué dijo textualmente y la hora"
            oninput="updSub(${fi},'docs','${esc(doc)}','obs',this.value)"></td>
+      <td style="min-width:190px"><select onchange="updSub(${fi},'docs','${esc(doc)}','respondio',this.value)">${opts(quienOpts, respVal)}</select></td>
     </tr>`;
   }).join('');
   return `
   <div class="panel">
     <h2>G. Verificación documental en obra</h2>
+    <div class="grid2" style="margin-bottom:12px;align-items:end">
+      <label>Profesional que responde (por defecto para todas las preguntas)
+        <select onchange="setDocRespondioDefault(${fi}, this.value)">
+          <option value="">— Seleccionar profesional por defecto —</option>
+          ${quienOpts.filter(Boolean).map(q=>`<option value="${esc(q)}" ${defResp===q?'selected':''}>${esc(q)}</option>`).join('')}
+        </select>
+      </label>
+      <div class="muted" style="padding-bottom:6px">Al seleccionarlo, se asigna automáticamente en todas las filas; puede cambiarlo individualmente en cualquier documento.</div>
+    </div>
     <div class="tbl-wrap">
       <table class="tbl">
         <thead><tr>
-          <th>Documento</th><th>Profesional que respondió</th><th>¿En obra?</th><th>¿Actualizado?</th><th>¿Firmado?</th>
-          <th>Observaciones / excusa (textual + hora)</th>
+          <th>Documento</th><th>¿En obra?</th><th>¿Actualizado?</th><th>¿Firmado?</th>
+          <th>Observaciones / excusa (textual + hora)</th><th>Profesional que respondió</th>
         </tr></thead>
         <tbody>${filas}</tbody>
       </table>
@@ -2061,9 +2227,18 @@ function renderM(fi, f){
   }).join('');
 
   const negativas = Array.isArray(f.negativas) ? f.negativas : (f.negativas = []);
-  const filasNeg = negativas.map((n,ri)=>`
+  const profNegOpts = profesionalesFrenteNegativa(fi);
+  const filasNeg = negativas.map((n,ri)=>{
+    const selVal = n.profId || '';
+    return `
     <tr>
-      <td><input value="${esc(n.nombre||'')}" placeholder="Nombre completo" oninput="updRow(${fi},'negativas',${ri},'nombre',this.value)"></td>
+      <td style="min-width:210px">
+        <select class="no-print" onchange="setNegativaProf(${fi},${ri},this.value)" style="margin-bottom:4px;font-size:11.5px;background:#FFFBEA">
+          <option value="">— Seleccionar del catálogo del frente —</option>
+          ${profNegOpts.map(p=>`<option value="${esc(p.id)}" ${selVal===p.id?'selected':''}>${esc(p.nombre)} (${esc(p.entidad)} · ${esc(p.cargo||'—')})</option>`).join('')}
+        </select>
+        <input value="${esc(n.nombre||'')}" placeholder="Nombre completo" oninput="updRow(${fi},'negativas',${ri},'nombre',this.value)">
+      </td>
       <td><input value="${esc(n.cargo||'')}" placeholder="Cargo / entidad" oninput="updRow(${fi},'negativas',${ri},'cargo',this.value)"></td>
       <td><input value="${esc(n.tarjeta||'')}" placeholder="Tarjeta / cédula" oninput="updRow(${fi},'negativas',${ri},'tarjeta',this.value)"></td>
       <td style="min-width:200px"><input value="${esc(n.motivo||'')}" placeholder="Motivo textual de la negativa" oninput="updRow(${fi},'negativas',${ri},'motivo',this.value)"></td>
@@ -2074,7 +2249,8 @@ function renderM(fi, f){
         </div>
       </td>
       <td class="no-print" style="width:36px"><button class="mini danger" onclick="delRow(${fi},'negativas',${ri})" title="Quitar">✕</button></td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
 
   return `
   <div class="panel">
@@ -2091,14 +2267,17 @@ function renderM(fi, f){
     <div class="note">Use el botón ✍ para abrir el lienzo de firma digital. Si alguien no firma, regístrelo abajo en la constancia de negativa.</div>
 
     <h4>Constancia de negativa a firmar</h4>
-    <p class="muted" style="margin:0 0 8px">Registre aquí a los profesionales del Contratista o de la Interventoría que se negaron a firmar el documento de visitas.</p>
+    <p class="muted" style="margin:0 0 8px">Seleccione un profesional del frente desde el catálogo para completar automáticamente sus datos, o ingréselos manualmente.</p>
+    ${profNegOpts.length ? `<div class="chips no-print" style="margin-bottom:10px">
+      ${profNegOpts.map(p=>`<button class="chip" onclick="agregarNegativaDesdeCatalogo(${fi},'${esc(p.id)}')">＋ ${esc(p.nombre)}<span class="c">${esc(p.entidad)} · ${esc(p.cargo||'')}</span></button>`).join('')}
+    </div>` : ''}
     <div class="tbl-wrap">
       <table class="tbl">
-        <thead><tr><th>Nombre</th><th>Cargo / entidad</th><th>Tarjeta / cédula</th><th>Motivo textual</th><th>Hora</th><th class="no-print"></th></tr></thead>
+        <thead><tr><th>Profesional / Nombre</th><th>Cargo / entidad</th><th>Tarjeta / cédula</th><th>Motivo textual</th><th>Hora</th><th class="no-print"></th></tr></thead>
         <tbody>${filasNeg || '<tr><td colspan="6" class="muted" style="text-align:center;padding:12px">Sin negativas registradas.</td></tr>'}</tbody>
       </table>
     </div>
-    <button class="mini no-print" style="margin-top:10px" onclick="addRow(${fi},'negativas',{nombre:'',cargo:'',tarjeta:'',motivo:'',hora:''})">＋ Registrar negativa</button>
+    <button class="mini no-print" style="margin-top:10px" onclick="addRow(${fi},'negativas',{profId:'',nombre:'',cargo:'',tarjeta:'',motivo:'',hora:horaActual()})">＋ Registrar negativa manual</button>
 
     <h4>Hora de salida del frente</h4>
     <div class="grid3">
@@ -2122,6 +2301,65 @@ function setFirmaCargo(fi, ri, cargo){
     f.firmas[ri].tarjeta = m.tarjeta;
   }
   save(); render();
+}
+
+function profesionalesFrenteNegativa(fi){
+  const f = J().fronts[fi];
+  const out = [];
+  const c = CAT();
+  (c.contratista || []).forEach(p=>{
+    if(p.nombre && f.contratista[p.id] && f.contratista[p.id].presente){
+      out.push({
+        id: 'cont_' + p.id,
+        nombre: p.nombre,
+        cargo: p.cargo || '',
+        entidad: 'Contratista',
+        tarjeta: p.tarjetaProfesional || ''
+      });
+    }
+  });
+  (c.interventoria || []).forEach(p=>{
+    if(p.nombre && f.interventoria[p.id] && f.interventoria[p.id].presente){
+      out.push({
+        id: 'int_' + p.id,
+        nombre: p.nombre,
+        cargo: p.cargo || '',
+        entidad: 'Interventoría',
+        tarjeta: p.tarjetaProfesional || ''
+      });
+    }
+  });
+  return out;
+}
+
+function setNegativaProf(fi, ri, profId){
+  const f = J().fronts[fi];
+  const n = f.negativas[ri];
+  n.profId = profId;
+  const p = profesionalesFrenteNegativa(fi).find(x => x.id === profId);
+  if(p){
+    n.nombre = p.nombre;
+    n.cargo = [p.cargo, p.entidad].filter(Boolean).join(' · ');
+    n.tarjeta = p.tarjeta;
+    if(!n.hora) n.hora = horaActual();
+  }
+  save(); render();
+}
+
+function agregarNegativaDesdeCatalogo(fi, profId){
+  const f = J().fronts[fi];
+  const p = profesionalesFrenteNegativa(fi).find(x => x.id === profId);
+  if(!p) return;
+  f.negativas.push({
+    profId: p.id,
+    nombre: p.nombre,
+    cargo: [p.cargo, p.entidad].filter(Boolean).join(' · '),
+    tarjeta: p.tarjeta,
+    motivo: '',
+    hora: horaActual()
+  });
+  save(); render();
+  toast('Profesional agregado a constancia de negativa');
 }
 
 /* =========================================================
